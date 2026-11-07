@@ -34,3 +34,20 @@ class RoomInfo:
         if not self.room_json or 'owner' not in self.room_json:
             return None
         return self.room_json['owner']['nickname']
+
+    def get_viewer_count(self):
+        """ 当前直播间在线人数；接口未返回或字段缺失时返回 None
+            抖音该字段名可能有多种写法，逐个尝试：
+            room_view_stats.user_count / online_user_count / total_user_count
+        """
+        if not self.room_json:
+            return None
+        candidates = [self.room_json.get('room_view_stats'), self.room_json.get('stats')]
+        for stats in candidates:
+            if not isinstance(stats, dict):
+                continue
+            for key in ('user_count', 'online_user_count', 'total_user_count'):
+                value = stats.get(key)
+                if isinstance(value, int):
+                    return value
+        return None

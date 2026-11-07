@@ -57,6 +57,9 @@ class Recording:
             logger.debug(f'刷新 {self.room.room_name}({self.room.room_id}) 时room_json为None，结束录制')
             return False
         self.room_info = RoomInfo(self.room, room_json)
+        count = self.room_info.get_viewer_count()
+        if count is not None:
+            self.room.last_viewer_count = count
         if not self.room_info.is_going_on_live():
             record_manager.recordings.remove(self)
             logger.debug(f'刷新 {self.room.room_name}({self.room.room_id}) 时检测到已下播，结束录制')

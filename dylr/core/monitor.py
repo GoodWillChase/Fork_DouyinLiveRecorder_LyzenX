@@ -169,7 +169,15 @@ def check_room_using_api(room):
         cookie_utils.record_cookie_failed()
         return
     room_info = RoomInfo(room, room_json)
+    # 记录当前直播间在线人数(供日志与弹幕 txt 使用)
+    count = room_info.get_viewer_count()
+    if count is not None:
+        room.last_viewer_count = count
     if room_info.is_going_on_live():
-        logger.info_and_print(f'检测到 {room.room_name}({room.room_id}) 开始直播，启动录制。')
+        if count is not None:
+            logger.info_and_print(f'检测到 {room.room_name}({room.room_id}) 开始直播，'
+                                  f'当前在线 {count} 人，启动录制。')
+        else:
+            logger.info_and_print(f'检测到 {room.room_name}({room.room_id}) 开始直播，启动录制。')
 
         record_manager.start_recording(room, room_info)
