@@ -1,5 +1,6 @@
 # coding=utf-8
 import threading
+import traceback
 
 import requests
 
@@ -32,7 +33,12 @@ def record_cookie_failed():
     logger.debug('检测开播时返回系统繁忙')
     if need_refresh:
         logger.fatal_and_print('多次重试无法访问资源，可能是cookie失效')
-        plugin.on_cookie_invalid()
+        # 插件异常不得阻断自动刷新 cookie；否则一次插件报错就永久失去自愈能力
+        try:
+            plugin.on_cookie_invalid()
+        except Exception:
+            logger.error_and_print('插件钩子 on_cookie_invalid 执行异常，已忽略')
+            logger.debug(traceback.format_exc())
         auto_get_cookie()
 
 

@@ -11,6 +11,7 @@ import sys
 import logging
 import platform
 import threading
+import traceback
 
 from dylr.core import version, config, record_manager, monitor, cli_state_manager
 from dylr.util import logger
@@ -27,6 +28,19 @@ def request_stop():
     stop_all_threads.set()
 
 
+def _call_plugin(name, *args, **kwargs):
+    """ 调用插件钩子并隔离其异常。
+
+    插件是用户自定义扩展，任何异常都不应中断软件启动、录制或退出流程。
+    钩子本身的签名与默认行为不变；这里只包一层异常捕获并记录堆栈。
+    """
+    try:
+        getattr(plugin, name)(*args, **kwargs)
+    except Exception:
+        logger.error_and_print(f'插件钩子 {name} 执行异常，已忽略')
+        logger.debug(traceback.format_exc())
+
+
 def init(gui_mode: bool):
     global win_mode
     win_mode = gui_mode
@@ -37,7 +51,7 @@ def init(gui_mode: bool):
     if not check_dependencies():
         return
 
-    plugin.on_open(gui_mode)
+    _call_plugin('on_open', gui_mode)
 
     logger.info(f'software started. version: {version}. gui: {gui_mode}.')
     logger.info(f'platform: {platform.platform()}')
@@ -60,7 +74,7 @@ def init(gui_mode: bool):
         # t.setDaemon(True)
         t.start()
 
-    plugin.on_loaded(gui_mode)
+    _call_plugin('on_loaded', gui_mode)
 
     if gui_mode:
         t = threading.Thread(target=monitor.init)
@@ -76,13 +90,13 @@ def start_gui():
     # GUI被关闭时，继续往下运行
     request_stop()
     logger.info_and_print('GUI closed')
-    plugin.on_close()
+    _call_plugin('on_close')
 
 
 def sigint_handler(signum, frame):
     request_stop()
     logger.fatal_and_print('catched SIGINT(Ctrl+C) signal')
-    plugin.on_close()
+    _call_plugin('on_close')
 
 
 def check_dependencies():

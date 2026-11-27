@@ -1,6 +1,7 @@
 # coding=utf-8
 import os
 import time
+import traceback
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -135,7 +136,13 @@ class VideoRecorder:
 
         # 结束录制
         logger.info_and_print(f'{self.room.room_name}({self.room.room_id}) 录制结束')
-        plugin.on_live_end(self.room, filename)
+        # 插件异常不得阻断后续收尾(GUI 状态复位、再次检测直播、置停止标志)，
+        # 否则会留下「录制已停但状态未清理」的僵尸录制
+        try:
+            plugin.on_live_end(self.room, filename)
+        except Exception:
+            logger.error_and_print('插件钩子 on_live_end 执行异常，已忽略')
+            logger.debug(traceback.format_exc())
 
         # GUI
         if app.win_mode:
