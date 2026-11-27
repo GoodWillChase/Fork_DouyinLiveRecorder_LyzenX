@@ -13,6 +13,7 @@ import platform
 import threading
 import traceback
 
+from dylr import check_python_version
 from dylr.core import version, config, record_manager, monitor, cli_state_manager
 from dylr.util import logger
 from dylr.plugin import plugin
@@ -100,6 +101,9 @@ def sigint_handler(signum, frame):
 
 
 def check_dependencies():
+    if not check_python_version():
+        return False
+
     lack_dependencies = []
     try:
         import requests
@@ -117,6 +121,14 @@ def check_dependencies():
         import gmssl
     except:
         lack_dependencies.append('gmssl')
+    try:
+        import jsengine
+    except:
+        lack_dependencies.append('jsengine')
+    try:
+        import quickjs
+    except:
+        lack_dependencies.append('quickjs')
 
     if len(lack_dependencies) == 0:
         return True

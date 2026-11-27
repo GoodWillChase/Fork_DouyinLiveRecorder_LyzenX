@@ -1,6 +1,11 @@
-requests~=2.28.2
-websocket-client~=1.5.1
-protobuf==3.6.0
+# 要求 Python >= 3.9（推荐 3.13 / 3.14）；Python 3.8 已弃用，请勿再使用 conda py38。
+# protobuf 4.x+ 起禁止 protoc 3.6 生成代码直接创建 Descriptor，
+# 且 protobuf 3.6.0 依赖在 Python 3.10 已移除的 collections.MutableMapping，
+# 因此 dy_pb2.py 已改为运行时动态构造，不再锁定 protobuf==3.6.0。
+# 从旧环境迁移：conda deactivate，然后 python -m pip install -U -r requirements.txt
+requests>=2.32.0,<3
+websocket-client>=1.8.0,<2
+protobuf>=4.25.0,<8
 jsengine~=1.0.7.post1
-quickjs~=1.19.4
+quickjs>=1.19.4
 gmssl~=3.2.2

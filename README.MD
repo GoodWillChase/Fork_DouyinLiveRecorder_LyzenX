@@ -1,7 +1,7 @@
 # 抖音直播录制工具
 ## FAQ
 1. 自动转码、录制的无法播放：因为录制的是原始数据，方便做处理但很容易无法正常播放，所以移除了自动转码的功能(防止进一步损坏视频)。请使用 [b站录播姬](https://rec.danmuji.org/) 的录播修复工具进行修复，不要用ffmpeg直接转码。
-2. 最新版本python无法运行：请尝试使用3.8、3.9的版本运行，记得安装依赖(`pip install -r requirements.txt`)
+2. ~~最新版本python无法运行~~：**已支持新版 Python**，推荐 3.13 / 3.14，最低 3.9。**Python 3.8 已弃用、不再支持，请勿再使用 `conda activate py38`**（启动时会自动检测并拒绝运行）。旧 FAQ 中「只能用 3.8、3.9」的限制已通过重写 protobuf 生成代码解除。从旧环境迁移时请务必重新安装依赖：`python -m pip install -U -r requirements.txt`
 
 ## 特点
 - 支持无人值守自动监测和录制多个主播的直播。
@@ -43,9 +43,12 @@ Windows平台可以按键盘上的 *Win + R*，并在文本框中输入`cmd`，�
 使用方法见下方
 
 ### 安装依赖
-`pip install -r requirements.txt`
+`pip install -U -r requirements.txt`
 
 Windows平台可双击`安装依赖.bat`以自动安装所需依赖。
+
+> **Python 版本要求**：最低 3.9，推荐 3.13 / 3.14（已实测）。**Python 3.8 已弃用**，不要再新建或激活 py38 环境；若误用旧版本，启动时会给出明确的迁移提示并停止运行。
+> `quickjs` 是 C 扩展，在没有预编译 wheel 的平台需要本地编译，macOS 请先执行 `xcode-select --install` 安装命令行工具。
 
 ### 配置文件
 在软件根目录下找到 config.txt，用文本编辑器打开它。里面对各选项都作了说明，可以根据自己的需求调整。
@@ -96,6 +99,16 @@ important 为 true 的情况下，该主播使用独立线程检测，以保证�
 运行命令行版，Windows 平台直接打开 运行命令行版.bat 就可以了。
 
 Windows 或 Linux 下，在软件根目录下执行指令 `python3 main.pyw`。
+
+macOS 下在软件根目录执行 `python3 main.pyw` 即可。**不再需要 `conda activate py38`**；若当前仍停留在旧的 py38 环境，请先退出并改用新版 Python：
+
+```bash
+conda deactivate
+python3 -m pip install -U -r requirements.txt
+python3 main.pyw
+```
+
+系统自带的 Python 3.13 / 3.14 均可直接使用。旧的 conda py38 环境如需清理，可执行 `conda env remove -n py38`（会删除整个环境且不可逆，请先确认其中没有其它项目还需要保留的依赖）。
 
 对于命令行版，当配置或房间修改时，需要重新启动软件才能生效。
 
