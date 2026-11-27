@@ -30,7 +30,7 @@ def init():
 
     while True:
         time.sleep(0.1)
-        if app.stop_all_threads:
+        if app.stop_all_threads.is_set():
             time.sleep(1)  # 给时间让其他线程结束
             break
 
@@ -108,7 +108,7 @@ def check_thread_task():
         else:
             break
 
-        if app.stop_all_threads:
+        if app.stop_all_threads.is_set():
             break
 
         # 如果房间被移除，但本次检测已经包含了该房间，则不检测该房间
@@ -141,7 +141,7 @@ def check_room(room):
 
 def rooms_without_web_rid_thread():
     while True:
-        if app.stop_all_threads:
+        if app.stop_all_threads.is_set():
             break
         for room in record_manager.get_room_without_web_rid():
             try:
@@ -166,7 +166,8 @@ def check_room_using_api(room):
 
     room_json = dy_api.get_live_state_json(room.room_id)
     if room_json is None:
-        cookie_utils.record_cookie_failed()
+        # get_live_state_json 内部已对Cookie失效/系统繁忙记过失败；
+        # 纯网络失败不记，避免网络抖动误触发 cookie 刷新风暴。下一轮检测会自然重试。
         return
     room_info = RoomInfo(room, room_json)
     # 记录当前直播间在线人数(供日志与弹幕 txt 使用)

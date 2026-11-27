@@ -10,10 +10,19 @@ import time
 
 import jsengine
 import requests
+from requests.adapters import HTTPAdapter
 
 from dylr.core.abogus import ABogus
+from dylr.core.retry_policy import RetryPolicy
 from dylr.core.room_info import RoomInfo
 from dylr.util import cookie_utils, logger, url_utils
+
+# 统一 HTTP 会话与超时：连接 5s / 读取 15s，杜绝网络异常导致的永久挂起。
+# 会话复用连接，降低频繁开播检测时的握手开销。
+HTTP_TIMEOUT = (5, 15)
+_session = requests.Session()
+_session.mount('https://', HTTPAdapter(pool_connections=32, pool_maxsize=32, max_retries=2))
+_session.mount('http://', HTTPAdapter(pool_connections=32, pool_maxsize=32, max_retries=2))
 
 
 def get_api_url(room_id):
@@ -41,27 +50,52 @@ def find_stream_url(room):
     return stream_url
 
 
-def get_live_state_json(room_id):
-    api_url = get_api_url(room_id)
-    req = requests.get(api_url, headers=get_request_headers(), proxies=get_proxies())
-    res = req.text
-    if '系统繁忙，请稍后再试' in res:
-        cookie_utils.record_cookie_failed()
-    try:
-        info_json = json.loads(res)
-    except:
-        logger.debug(f'failed to load response of GET to json when searching stream url of {room_id}, using api 1, '
-                     f'response: ' + res)
-        cookie_utils.record_cookie_failed()
-        return None
-    try:
-        info_json = info_json['data']['data'][0]
-    except:
-        logger.debug(f'failed to load json when searching stream url of {room_id}, using api 1, '
-                     f'response: ' + res)
-        cookie_utils.record_cookie_failed()
-        return None
-    return info_json
+def get_live_state_json(room_id, retry=True):
+    """ 获取直播间状态 JSON。
+
+    :param retry: 网络抖动/系统繁忙时是否做有限退避重试。monitor/录制链路调用时开启，
+                  避免一次网络抖动就误判为 cookie 失效或下播。解析失败(响应结构异常)
+                  仍记为 cookie 失败，因为那通常意味着 token/session 已失效。
+    """
+    policy = RetryPolicy(base_delay=1, max_delay=8, max_attempts=4) if retry else None
+    while True:
+        try:
+            api_url = get_api_url(room_id)
+        except Exception:
+            # 签名生成偶发异常(js 引擎等)，同样按网络类失败退避重试
+            if policy is not None and policy.wait_and_retry():
+                continue
+            logger.debug(f'failed to generate signature for {room_id}')
+            return None
+        try:
+            req = _session.get(api_url, headers=get_request_headers(),
+                               proxies=get_proxies(), timeout=HTTP_TIMEOUT)
+        except requests.exceptions.RequestException as e:
+            # 纯网络异常(超时/连接失败/代理错误)不代表 cookie 失效，不记 cookie_failed，
+            # 否则网络不好会误触发 cookie 刷新风暴。改为退避重试后返回 None。
+            if policy is not None and policy.wait_and_retry():
+                logger.debug(f'network error when fetching live state of {room_id}, '
+                             f'retrying({policy.attempts}): {type(e).__name__}')
+                continue
+            logger.debug(f'network error when fetching live state of {room_id}: {type(e).__name__}')
+            return None
+        res = req.text
+        # "系统繁忙"是抖音风控/限流信号，退避重试；仍失败才记 cookie 失败
+        if '系统繁忙，请稍后再试' in res:
+            if policy is not None and policy.wait_and_retry():
+                continue
+            cookie_utils.record_cookie_failed()
+            return None
+        try:
+            info_json = json.loads(res)
+            info_json = info_json['data']['data'][0]
+        except Exception:
+            # 响应能拿到但结构异常，通常是 token/session 失效，记 cookie 失败
+            logger.debug(f'failed to parse live state json of {room_id}, response: ' + res)
+            cookie_utils.record_cookie_failed()
+            return None
+        # 请求与解析都成功，重置重试状态
+        return info_json
 
 
 def get_danmu_ws_url(room_id, live_room_real_id, retry=0):
@@ -108,11 +142,11 @@ navigator = {{
 
 
 def get_web_rid_from_short_url(url: str):
-    resp = requests.head(url, headers=get_request_headers(), proxies=get_proxies())
+    resp = _session.head(url, headers=get_request_headers(), proxies=get_proxies(), timeout=HTTP_TIMEOUT, allow_redirects=False)
     full_uri = resp.headers.get('location')
     room_id = full_uri[full_uri.index('reflow/') + 7:full_uri.index('?')]
     api = f'https://webcast.amemv.com/webcast/room/reflow/info/?type_id=0&live_id=1&room_id={room_id}&app_id=1128'
-    resp = requests.get(api, headers=get_request_headers(), proxies=get_proxies())
+    resp = _session.get(api, headers=get_request_headers(), proxies=get_proxies(), timeout=HTTP_TIMEOUT)
     json_root = json.loads(resp.text)
     return json_root['data']['room']['owner']['web_rid']
 
@@ -132,11 +166,12 @@ def get_user_info(sec_user_id):
     }
     prefix = 'https://www.douyin.com/aweme/v1/web/aweme/post/?'
     query = f'device_platform=webapp&aid=6383&channel=channel_pc_web&sec_user_id={sec_user_id}&max_cursor=0&locate_query=false&show_live_replay_strategy=1&count=1&publish_video_strategy_type=2&pc_client_type=1&version_code=170400&version_name=17.4.0&cookie_enabled=true&screen_width=2195&screen_height=1235&browser_language=zh-CN&browser_platform=Win32&browser_name=Chrome&browser_version=100.0.4896.75&browser_online=true&engine_name=Blink&engine_version=100.0.4896.75&os_name=Windows&os_version=10&cpu_core_num=12&device_memory=8&platform=PC&downlink=10&effective_type=4g&round_trip_time=0&webid=7201842352902161920&msToken={ms_token}'
-    response = json.loads(requests.post(
-        "http://47.115.208.101:9090/xb", data={"param": query}, headers=headers).text)
+    response = json.loads(_session.post(
+        "http://47.115.208.101:9090/xb", data={"param": query}, headers=headers,
+        timeout=HTTP_TIMEOUT).text)
     params = response["param"]
-    resp = requests.get(prefix + params,
-                        headers=headers, proxies=get_proxies())
+    resp = _session.get(prefix + params,
+                        headers=headers, proxies=get_proxies(), timeout=HTTP_TIMEOUT)
     nickname_index = resp.text.find('nickname')
     if nickname_index == -1:
         return None, None
@@ -172,10 +207,15 @@ def generate_random_str(randomlength):
 
 
 def is_going_on_live(room):
+    """ 是否正在直播。
+
+    注意返回三态：True=在播，False=确认下播，None=查询失败(网络异常/接口被拦)。
+    调用方(尤其弹幕重连判断)必须区分 False 与 None：
+    网络查询失败不能当作下播，否则一次抖动就会永久放弃重连。
+    """
     room_json = get_live_state_json(room.room_id)
     if room_json is None:
-        cookie_utils.record_cookie_failed()
-        return False
+        return None
     room_info = RoomInfo(room, room_json)
     return room_info.is_going_on_live()
 

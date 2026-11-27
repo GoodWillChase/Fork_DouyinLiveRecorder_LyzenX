@@ -7,6 +7,7 @@ from requests.adapters import HTTPAdapter
 
 from dylr.plugin import plugin
 from dylr.core import app, config, transcode_manager
+from dylr.core.retry_policy import RetryPolicy, is_offline_error
 from dylr.core.room import Room
 from dylr.core.room_info import RoomInfo
 from dylr.util import cookie_utils, logger
@@ -29,28 +30,46 @@ class VideoRecorder:
             cookie_utils.record_cookie_failed()
             return
 
-        # 获取成功，清除 cookie failed 记录
-        cookie_utils.cookie_failed = 0
+        # 获取成功，清除 cookie failed 记录(线程安全)
+        cookie_utils.reset_cookie_failed()
         # GUI
         if app.win_mode:
             app.win.set_state(self.room, '正在录制', color='#0000bb')
 
         s = requests.Session()
         s.mount(stream_url, HTTPAdapter(max_retries=3))
-        for retry in range(1, 5):
-            if retry == 4:
-                logger.error_and_print(f'{self.room.room_name}({self.room.room_id})直播获取超时。')
-                self.stop()
-                time.sleep(30)
-                self.recording.refresh_video_recorder()
-                return
+        # 统一重连状态机：指数退避 + 抖动，失败次数达到上限才放弃
+        policy = RetryPolicy(base_delay=2, max_delay=30, max_attempts=5)
+        downloading = None
+        while True:
             try:
                 downloading = s.get(
                     stream_url, timeout=(5, 10), verify=False, stream=True
                 )
+                policy.reset()  # 连接成功，清零失败计数
                 break
-            except (requests.exceptions.ReadTimeout, requests.exceptions.ConnectionError):
-                logger.error_and_print(f'{self.room.room_name}({self.room.room_id})直播获取超时，正在重试({retry})')
+            except requests.exceptions.RequestException as e:
+                if is_offline_error(e):
+                    logger.error_and_print(f'{self.room.room_name}({self.room.room_id})直播流不可用，判定为已结束')
+                    break
+                logger.error_and_print(f'{self.room.room_name}({self.room.room_id})直播获取超时，正在重试({policy.attempts + 1})')
+
+                def abort_wait():
+                    return self.stop_signal or app.stop_all_threads.is_set()
+
+                if not policy.wait_and_retry(abort_check=abort_wait):
+                    # 停止信号导致的中止：不再触发 refresh，避免停止后又拉起录制
+                    if abort_wait():
+                        self.stop()
+                        return
+                    logger.error_and_print(f'{self.room.room_name}({self.room.room_id})直播获取超时，重试次数已达上限')
+                    self.stop()
+                    self.recording.refresh_video_recorder()
+                    return
+        if downloading is None:
+            self.stop()
+            self.recording.refresh_video_recorder()
+            return
 
         # 测试时发现，虽然判断了目录是否存在，但存在多个线程同时创建的可能性(极低)，固加上异常捕捉
         if not os.path.exists('download'):
@@ -64,32 +83,59 @@ class VideoRecorder:
             except FileExistsError:  # 防止多个线程同时创建文件导致的错误
                 pass
 
-        with open(filename, 'wb') as file:
+        # 先写 .part 临时文件，正常结束后原子 rename，杜绝半截/损坏的 flv
+        part_filename = filename + '.part'
+        write_ok = False
+        try:
+            with open(part_filename, 'wb') as file:
+                try:
+                    for data in downloading.iter_content(chunk_size=1024):
+                        if data:
+                            file.write(data)
+                            if self.stop_signal:  # 主动停止录制
+                                logger.info_and_print(f'主动停止{self.room.room_name}({self.room.room_id})的录制')
+                                write_ok = True  # 主动停止也保留已录制内容
+                                break
+                    else:
+                        write_ok = True  # 正常读完流
+                except (requests.exceptions.RequestException, OSError) as e:
+                    # 统一捕获所有网络/读取异常：可能是下播、主播卡顿或网络抖动
+                    if is_offline_error(e):
+                        logger.info_and_print(f'{self.room.room_name}({self.room.room_id})直播流中断({type(e).__name__})，判定为已结束')
+                    else:
+                        logger.warning_and_print(f'{self.room.room_name}({self.room.room_id})直播流读取异常({type(e).__name__})，结束本段录制')
+        finally:
+            # 无论正常结束还是异常，都释放 HTTP 连接
             try:
-                for data in downloading.iter_content(chunk_size=1024):
-                    if data:
-                        file.write(data)
-                        if self.stop_signal:  # 主动停止录制
-                            logger.info_and_print(f'主动停止{self.room.room_name}({self.room.room_id})的录制')
-                            break
-            except requests.exceptions.ConnectionError:
-                # 下载出错(一般是下载超时)，可能是直播已结束，或主播长时间卡顿，先结束录制，然后再检测是否在直播
+                downloading.close()
+            except Exception:
                 pass
+
+        # 校验内容：过滤 0 字节与 404 错误页，无效的丢弃
+        if write_ok and os.path.exists(part_filename):
+            file_size = os.stat(part_filename).st_size
+            if file_size == 0:
+                write_ok = False
+            elif file_size < 1024:
+                with open(part_filename, 'r', encoding='utf-8', errors='ignore') as f:
+                    if '<head><title>404 Not Found</title></head>' in str(f.read()):
+                        write_ok = False
+
+        # 原子落盘：有效内容 rename 为正式文件；无效则删除 part
+        if write_ok and os.path.exists(part_filename):
+            try:
+                os.replace(part_filename, filename)
+            except OSError:
+                logger.error_and_print(f'{self.room.room_name}({self.room.room_id})重命名录制文件失败')
+        elif os.path.exists(part_filename):
+            try:
+                os.remove(part_filename)
+            except OSError:
+                pass
+
         # 结束录制
         logger.info_and_print(f'{self.room.room_name}({self.room.room_id}) 录制结束')
         plugin.on_live_end(self.room, filename)
-
-        if os.path.exists(filename):
-            file_size = os.stat(filename).st_size
-            # 录制的视频大小为0，删除文件
-            if file_size == 0:
-                os.remove(filename)
-            # 录制到的内容是404，删除文件
-            elif file_size < 1024:
-                with open(filename, 'r', encoding='utf-8') as f:
-                    file_info = str(f.read())
-                if '<head><title>404 Not Found</title></head>' in file_info:
-                    os.remove(filename)
 
         # GUI
         if app.win_mode:

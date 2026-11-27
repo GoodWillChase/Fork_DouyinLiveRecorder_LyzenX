@@ -88,11 +88,10 @@ class GripFrame(ttk.LabelFrame):
         room = record_manager.get_room(web_rid)
         if room is None:
             return
-        record_manager.rooms.remove(room)
+        # 先停止该房间正在进行的录制，再删除房间(线程安全)
+        record_manager.stop_recording(room)
+        record_manager.remove_room(room)
         config.save_rooms()
-        recording = record_manager.get_recording(room)
-        if recording is not None:
-            recording.stop()
 
     def _set_auto_record(self, web_rid, event):
         room = record_manager.get_room(web_rid)

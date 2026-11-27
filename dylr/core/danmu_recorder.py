@@ -2,15 +2,18 @@
 import _thread
 import gzip
 import os
+import threading
 import time
 import traceback
 import unicodedata
+from xml.sax.saxutils import escape as xml_escape
 
 import websocket
 from google.protobuf import json_format
 
 from dylr.core import dy_api, app, record_manager, config
 from dylr.core.dy_pb2 import PushFrame, Response, ChatMessage
+from dylr.core.retry_policy import RetryPolicy
 from dylr.core.room_info import RoomInfo
 from dylr.util import logger, cookie_utils
 
@@ -33,6 +36,11 @@ def align_name(name: str) -> str:
     return name + ' ' * (NAME_DISPLAY_WIDTH - width + 2)
 
 
+def _xml_attr(text) -> str:
+    """ XML 属性值转义：除 & < > 外，还要转义引号 """
+    return xml_escape(str(text), {'"': '&quot;', "'": '&apos;'})
+
+
 class DanmuRecorder:
     def __init__(self, room, room_real_id, start_time=None):
         self.room = room
@@ -44,7 +52,10 @@ class DanmuRecorder:
         self.stop_signal = False
         self.danmu_amount = 0
         self.last_danmu_time = 0
-        self.retry = 0
+        # 统一重连状态机：指数退避 + 抖动，连接成功后清零
+        self.retry_policy = RetryPolicy(base_delay=2, max_delay=30, max_attempts=10)
+        # XML 文件尾是否已写入(避免 _onClose 与 start 的 finally 重复写 </i>)
+        self._xml_closed = False
         # 纯文本弹幕文件(按弹幕时间归档到当天)，记录当前写入的日期与文件名
         self.text_date = None
         self.text_filename = None
@@ -62,10 +73,9 @@ class DanmuRecorder:
         self.start_time_t = int(time.mktime(self.start_time))
         logger.info_and_print(f'开始录制 {self.room_name}({self.room_id}) 的弹幕')
 
-        if not os.path.exists("download"):
-            os.mkdir("download")
-        if not os.path.exists("download/" + self.room_name):
-            os.mkdir("download/" + self.room_name)
+        # exist_ok 避免多房间并发创建时抛 FileExistsError
+        os.makedirs("download", exist_ok=True)
+        os.makedirs("download/" + self.room_name, exist_ok=True)
 
         start_time_str = time.strftime('%Y%m%d_%H%M%S', self.start_time)
         self.filename = f"download/{self.room_name}/{start_time_str}.xml"
@@ -74,6 +84,7 @@ class DanmuRecorder:
             file.write("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
                        "<?xml-stylesheet type=\"text/xsl\" href=\"#s\"?>\n"
                        "<i>\n")
+        self._xml_closed = False
         self.ws = websocket.WebSocketApp(
             url=dy_api.get_danmu_ws_url(self.room_id, self.room_real_id),
             header=dy_api.get_request_headers(), cookie=cookie_utils.cookie_cache,
@@ -88,10 +99,34 @@ class DanmuRecorder:
         # 从当前时刻开始计时，避免心跳刚启动就立刻重复拉取人数
         self._last_viewer_refresh = time.time()
 
-        self.ws.run_forever()
+        try:
+            self.ws.run_forever()
+        finally:
+            # 异常路径同样保证 XML 闭合，不产生半截 XML
+            self._close_xml()
 
     def stop(self):
+        """ 主动停止：置停止标志并关闭 WebSocket，使 run_forever/心跳尽快退出 """
         self.stop_signal = True
+        if self.ws is not None:
+            try:
+                self.ws.close()
+            except Exception:
+                logger.debug(traceback.format_exc())
+
+    def _close_xml(self):
+        """ 幂等写入 XML 文件尾 """
+        if self._xml_closed:
+            return
+        self._xml_closed = True
+        filename = getattr(self, 'filename', None)
+        if not filename:
+            return
+        try:
+            with open(filename, 'a', encoding='UTF-8') as file:
+                file.write('</i>')
+        except OSError:
+            logger.debug(traceback.format_exc())
 
     def _begin_text_line(self, now):
         """ 写入任意一行(人数行/弹幕行)前的统一准备：切换当天文件 + 本场首次插入场次分隔空行。
@@ -167,57 +202,65 @@ class DanmuRecorder:
             file.write(f'{time_str}  【人数】{count}\n')
 
     def _onMessage(self, ws: websocket.WebSocketApp, message: bytes):
-        wssPackage = PushFrame()
-        wssPackage.ParseFromString(message)
-        logid = wssPackage.logid
-        decompressed = gzip.decompress(wssPackage.payload)
-        payloadPackage = Response()
-        payloadPackage.ParseFromString(decompressed)
+        # 单条消息解析失败不应杀死整个弹幕线程
+        try:
+            wssPackage = PushFrame()
+            wssPackage.ParseFromString(message)
+            logid = wssPackage.logid
+            decompressed = gzip.decompress(wssPackage.payload)
+            payloadPackage = Response()
+            payloadPackage.ParseFromString(decompressed)
 
-        # 发送ack包
-        if payloadPackage.needAck:
-            obj = PushFrame()
-            obj.payloadType = 'ack'
-            obj.logid = logid
-            obj.payloadType = payloadPackage.internalExt
-            data = obj.SerializeToString()
-            ws.send(data, websocket.ABNF.OPCODE_BINARY)
-        # 处理消息
-        for msg in payloadPackage.messagesList:
-            if msg.method == 'WebcastChatMessage':
-                chatMessage = ChatMessage()
-                chatMessage.ParseFromString(msg.payload)
-                data = json_format.MessageToDict(chatMessage, preserving_proto_field_name=True)
-                now = time.time()
-                second = now - self.start_time_t
-                self.danmu_amount += 1
-                self.last_danmu_time = now
-                user_info = data['user']
-                user = user_info['nickName']
-                content = data['content']
-                # 抖音号(抖音主页可见的ID)，便于拿去抖音搜索该用户
-                display_id = str(user_info.get('displayId') or '').strip()
-                # 数字 uid(用户内部ID)
-                uid = str(user_info.get('id') or '').strip()
-                # 构建属性，顺序固定为: displayId, uid, user(昵称放最后)
-                # 注意: 抖音号未设置时接口会返回 '0'，需要排除
-                uid_attrs = ''
-                if display_id and display_id != '0':
-                    uid_attrs += f' displayId="{display_id}"'
-                if uid:
-                    uid_attrs += f' uid="{uid}"'
-                # 写入单条数据
-                with open(self.filename, 'a', encoding='UTF-8') as file:
-                    file.write(f"  <d p=\"{round(second, 2)},1,25,16777215,"
-                               f"{int(now * 1000)},0,1602022773,0\"{uid_attrs} user=\"{user}\">{content}</d>\n")
-                # 同时以纯文本形式写入当天的弹幕文件(不带 id，内容前加 "> ")
-                self.write_danmu_text(user, content, now)
-                # print(data['user']['nickName'] + ': ' + data['content'])
+            # 发送ack包
+            if payloadPackage.needAck:
+                obj = PushFrame()
+                obj.payloadType = 'ack'
+                obj.logid = logid
+                obj.payloadType = payloadPackage.internalExt
+                data = obj.SerializeToString()
+                ws.send(data, websocket.ABNF.OPCODE_BINARY)
+            # 处理消息
+            for msg in payloadPackage.messagesList:
+                if msg.method == 'WebcastChatMessage':
+                    chatMessage = ChatMessage()
+                    chatMessage.ParseFromString(msg.payload)
+                    data = json_format.MessageToDict(chatMessage, preserving_proto_field_name=True)
+                    now = time.time()
+                    second = now - self.start_time_t
+                    self.danmu_amount += 1
+                    self.last_danmu_time = now
+                    # 收到弹幕说明连接真实可用，清零重连失败计数
+                    self.retry_policy.reset()
+                    user_info = data['user']
+                    raw_user = user_info.get('nickName', '')
+                    raw_content = data.get('content', '')
+                    # 抖音号(抖音主页可见的ID)，便于拿去抖音搜索该用户
+                    display_id = str(user_info.get('displayId') or '').strip()
+                    # 数字 uid(用户内部ID)
+                    uid = str(user_info.get('id') or '').strip()
+                    # 构建属性，顺序固定为: displayId, uid, user(昵称放最后)
+                    # 注意: 抖音号未设置时接口会返回 '0'，需要排除
+                    uid_attrs = ''
+                    if display_id and display_id != '0':
+                        uid_attrs += f' displayId="{_xml_attr(display_id)}"'
+                    if uid:
+                        uid_attrs += f' uid="{_xml_attr(uid)}"'
+                    # 写入单条数据(XML 做转义，解析后仍是原始文本)
+                    with open(self.filename, 'a', encoding='UTF-8') as file:
+                        file.write(f"  <d p=\"{round(second, 2)},1,25,16777215,"
+                                   f"{int(now * 1000)},0,1602022773,0\"{uid_attrs} "
+                                   f"user=\"{_xml_attr(raw_user)}\">{xml_escape(raw_content)}</d>\n")
+                    # 同时以纯文本形式写入当天的弹幕文件(用原始内容，不带 id，内容前加 "> ")
+                    self.write_danmu_text(raw_user, raw_content, now)
+                    # print(data['user']['nickName'] + ': ' + data['content'])
+        except Exception:
+            # 避免单条坏消息导致弹幕录制整体崩溃
+            logger.debug(traceback.format_exc())
 
     def _heartbeat(self, ws: websocket.WebSocketApp):
         t = 9
         while True:
-            if app.stop_all_threads or self.stop_signal:
+            if app.stop_all_threads.is_set() or self.stop_signal:
                 ws.close()
                 break
             if not ws.keep_running:
@@ -234,39 +277,84 @@ class DanmuRecorder:
                 obj.payloadType = 'hb'
                 data = obj.SerializeToString()
                 ws.send(data, websocket.ABNF.OPCODE_BINARY)
-                # 没弹幕，重新连接
-                if self.retry < 3 and self.danmu_amount == 0 and t > 30:
+                # 连上却一直没弹幕，主动断线重连(次数由统一状态机控制)
+                if not self.retry_policy.exhausted() and self.danmu_amount == 0 and t > 30:
                     ws.close()
-                    logger.warning_and_print(f'{self.room_name}({self.room_id}) 无法获取弹幕，正在重试({self.retry+1})')
-                    # time.sleep(5)
-                    # if dy_api.is_going_on_live(self.room):
-                    #     self.start_time = None  # 防止同名覆盖
-                    #     self.start()
-                    #     self.retry += 1
-                    #     break
+                    logger.warning_and_print(f'{self.room_name}({self.room_id}) 无法获取弹幕，正在重试({self.retry_policy.attempts + 1})')
                 now = time.time()
                 # 太长时间没弹幕，检测是否是下播了，可能下播后并没有断开 websocket
+                # 只有「确认下播」才关闭；查询失败(None)保持连接，避免网络抖动误停
                 if t > 30 and now - self.last_danmu_time > 60:
-                    if not dy_api.is_going_on_live(self.room):
+                    if dy_api.is_going_on_live(self.room) is False:
                         ws.close()
             t += 1
             time.sleep(1)
 
+    def _probe_reconnect(self):
+        """ 重连次数耗尽后的低频探测：确认仍在播且未被停止时，重置计数并恢复录制。 """
+        probe_gap = 60
+        while not self.stop_signal and not app.stop_all_threads.is_set():
+            # 分段睡眠，让停止信号能及时生效
+            remaining = probe_gap
+            while remaining > 0:
+                if self.stop_signal or app.stop_all_threads.is_set():
+                    return
+                time.sleep(min(0.5, remaining))
+                remaining -= 0.5
+            if self.stop_signal or app.stop_all_threads.is_set():
+                return
+            try:
+                live_state = dy_api.is_going_on_live(self.room)
+            except Exception:
+                logger.debug(traceback.format_exc())
+                continue
+            if live_state is False:
+                logger.info_and_print(f'{self.room_name}({self.room_id})已下播，停止弹幕探测')
+                return
+            if live_state is None:
+                continue
+            logger.info_and_print(f'{self.room_name}({self.room_id})探测到仍在直播，恢复弹幕录制')
+            self.retry_policy.reset()
+            self.start_time = None
+            self.start()
+            return
+
     def _onError(self, ws, error):
         logger.error_and_print(f'[onError] {self.room_name}({self.room_id})弹幕录制抛出一个异常')
-        logger.error_and_print(traceback.format_exc())
-
+        logger.error_and_print(f'{error}')
 
     def _onClose(self, ws, a, b):
-        # 写入文件尾
-        with open(self.filename, 'a', encoding='UTF-8') as file:
-            file.write('</i>')
+        self._close_xml()
         logger.info_and_print(f'{self.room_name}({self.room_id}) 弹幕录制结束')
-        if app.stop_all_threads:
+        if self.stop_signal or app.stop_all_threads.is_set():
             return
-        if self.retry < 10 and dy_api.is_going_on_live(self.room):
-            self.retry += 1
-            logger.info_and_print(f'{self.room_name}({self.room_id})弹幕录制重试({self.retry})')
+        if self.retry_policy.exhausted():
+            # 达到上限后不再高频重连，改为低频探测：网络/风控恢复后仍能自愈，
+            # 而不是一次长时间故障就永久停掉弹幕录制。
+            logger.warning_and_print(
+                f'{self.room_name}({self.room_id})弹幕重连已达上限，转为每60秒探测一次')
+            threading.Thread(target=self._probe_reconnect, daemon=True).start()
+            return
+        # 只有「确认下播」才停止；查询失败(None)不能当作下播，否则一次网络抖动
+        # 就会让弹幕录制永久停掉，再也不会重连。
+        live_state = dy_api.is_going_on_live(self.room)
+        if live_state is False:
+            logger.info_and_print(f'{self.room_name}({self.room_id})已下播，停止弹幕录制')
+            return
+        if live_state is None:
+            logger.warning_and_print(
+                f'{self.room_name}({self.room_id})直播状态查询失败，按网络异常处理并重连')
+
+        def on_wait(delay, attempts):
+            logger.info_and_print(f'{self.room_name}({self.room_id})弹幕录制重试({attempts})，'
+                                  f'{delay:.1f}秒后重连')
+
+        def abort_wait():
+            return self.stop_signal or app.stop_all_threads.is_set()
+
+        # 退避等待期间若用户主动停止/全局退出，立即中止，不再 start()
+        if self.retry_policy.wait_and_retry(hook=on_wait, abort_check=abort_wait):
+            if abort_wait():
+                return
             self.start_time = None
-            time.sleep(1)
             self.start()

@@ -25,6 +25,8 @@ configs = {
     'cli_key_l': False,
     # 录制过程中刷新直播间人数的间隔(秒)；0 表示关闭录制中的人数刷新
     'viewer_count_period': 60,
+    # 是否在录制结束后把本场断流产生的多个 flv 片段合并为一个(需要 ffmpeg)
+    'merge_flv_segments': False,
     # 'ffmpeg_path': '',
     # 'auto_transcode': False,
     # 'auto_transcode_encoder': 'copy',
@@ -191,4 +193,8 @@ def is_cli_key_l_enable():
 
 def get_viewer_count_period():
     return configs['viewer_count_period']
+
+
+def is_merge_flv_segments():
+    return configs['merge_flv_segments']
 

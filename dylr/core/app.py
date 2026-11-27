@@ -18,8 +18,13 @@ from dylr.plugin import plugin
 
 win_mode = False
 win = None
-# 处理 ctrl+c
-stop_all_threads = False
+# 全局停止信号：threading.Event 保证多线程读写安全(原布尔标志存在线程安全与可见性问题)
+stop_all_threads = threading.Event()
+
+
+def request_stop():
+    """ 统一发起全局停止：置位停止事件(供 SIGINT/GUI 关闭/CLI 使用) """
+    stop_all_threads.set()
 
 
 def init(gui_mode: bool):
@@ -66,18 +71,16 @@ def init(gui_mode: bool):
 
 
 def start_gui():
-    global stop_all_threads
     from dylr.gui import app_win
     app_win.ApplicationWin()
     # GUI被关闭时，继续往下运行
-    stop_all_threads = True
+    request_stop()
     logger.info_and_print('GUI closed')
     plugin.on_close()
 
 
 def sigint_handler(signum, frame):
-    global stop_all_threads
-    stop_all_threads = True
+    request_stop()
     logger.fatal_and_print('catched SIGINT(Ctrl+C) signal')
     plugin.on_close()
 

@@ -66,8 +66,8 @@ def run():
                 print(f'{rec.room.room_name}({rec.room.room_id}) 已录制 {get_time_str(now - rec.start_time)}')
             print('------------------------------')
         if info == b'\x03':
-            app.stop_all_threads = True
+            app.request_stop()
             print('捕捉到Ctrl+C，关闭L键功能，尝试关闭软件')
             break
-        if app.stop_all_threads:
+        if app.stop_all_threads.is_set():
             break
