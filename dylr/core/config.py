@@ -23,6 +23,8 @@ configs = {
     'check_threads': 1,
     'check_wait': 0.5,
     'cli_key_l': False,
+    # 录制过程中刷新直播间人数的间隔(秒)；0 表示关闭录制中的人数刷新
+    'viewer_count_period': 60,
     # 'ffmpeg_path': '',
     # 'auto_transcode': False,
     # 'auto_transcode_encoder': 'copy',
@@ -185,4 +187,8 @@ def is_auto_transcode_delete_origin():
 
 def is_cli_key_l_enable():
     return configs['cli_key_l']
+
+
+def get_viewer_count_period():
+    return configs['viewer_count_period']
 

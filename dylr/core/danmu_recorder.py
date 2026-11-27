@@ -9,8 +9,9 @@ import unicodedata
 import websocket
 from google.protobuf import json_format
 
-from dylr.core import dy_api, app, record_manager
+from dylr.core import dy_api, app, record_manager, config
 from dylr.core.dy_pb2 import PushFrame, Response, ChatMessage
+from dylr.core.room_info import RoomInfo
 from dylr.util import logger, cookie_utils
 
 # 纯文本弹幕文件中，用户名所占的显示宽度(全角字符按 2 个宽度计算)
@@ -52,6 +53,8 @@ class DanmuRecorder:
         self.text_started = False
         # 上一次写入弹幕 txt 的人数(用于只在变化时写，避免刷屏)
         self._last_written_viewer = None
+        # 上一次主动刷新人数的时间戳(录制中 monitor 不再轮询该房间，改由心跳线程定期拉取)
+        self._last_viewer_refresh = 0
 
     def start(self):
         if self.start_time is None:
@@ -82,30 +85,38 @@ class DanmuRecorder:
         if count is not None:
             self._write_viewer_count_line(count, time.time())
             logger.info_and_print(f'{self.room_name} 直播间在线人数: {count}')
+        # 从当前时刻开始计时，避免心跳刚启动就立刻重复拉取人数
+        self._last_viewer_refresh = time.time()
 
         self.ws.run_forever()
 
     def stop(self):
         self.stop_signal = True
 
-    def write_danmu_text(self, user, content, now):
-        """ 以『时间 用户名 > 弹幕内容』的纯文本格式，按弹幕时间写入当天的文件(同一天追加写，不每次开播都新建) """
+    def _begin_text_line(self, now):
+        """ 写入任意一行(人数行/弹幕行)前的统一准备：切换当天文件 + 本场首次插入场次分隔空行。
+            返回格式化后的时间字符串。人数行与弹幕行共用 text_started 标记，
+            保证同一天再次开播时只隔一次空行，且人数行不会被挤到上一场。 """
         time_str = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(now))
         date_str = time_str[:10]
-
         # 跨天或首次写入时，切换到对应日期的文件
         if date_str != self.text_date:
             self.text_date = date_str
             os.makedirs(f'download/{self.room_name}', exist_ok=True)
             self.text_filename = f'download/{self.room_name}/{date_str}.txt'
 
-        # 本场录制的第一次写入：若当天已有内容(即同一天再次开播)，先空两行隔开
+        # 本场第一次向当天文件写入内容时，若文件已有内容(同一天再次开播)，先空两行隔开
         if not self.text_started:
             self.text_started = True
             if (os.path.exists(self.text_filename)
                     and os.path.getsize(self.text_filename) > 0):
                 with open(self.text_filename, 'a', encoding='UTF-8') as file:
                     file.write('\n\n')
+        return time_str
+
+    def write_danmu_text(self, user, content, now):
+        """ 以『时间 用户名 > 弹幕内容』的纯文本格式，按弹幕时间写入当天的文件(同一天追加写，不每次开播都新建) """
+        time_str = self._begin_text_line(now)
 
         # 保证一条弹幕只占一行
         user = str(user).replace('\r', ' ').replace('\n', ' ')
@@ -123,6 +134,23 @@ class DanmuRecorder:
     def _onOpen(self, ws):
         _thread.start_new_thread(self._heartbeat, (ws,))
 
+    def _refresh_viewer_count(self):
+        """ 录制期间主动拉取开播接口刷新人数(monitor 此时已不再轮询该房间)。
+            接口失败时静默跳过，不影响弹幕录制。 """
+        try:
+            room_json = dy_api.get_live_state_json(self.room_id)
+            if not room_json:
+                return
+            count = RoomInfo(self.room, room_json).get_viewer_count()
+            if count is not None:
+                self.room.last_viewer_count = count
+            else:
+                # 人数取不到时打印接口实际返回的统计字段，便于排查字段名变更
+                logger.debug(f'{self.room_name} 人数字段未取到，'
+                             f'room_view_stats={room_json.get("room_view_stats")}')
+        except Exception:
+            logger.debug(traceback.format_exc())
+
     def _maybe_write_viewer_count(self, now):
         """ 人数发生变化时才写入弹幕 txt，避免刷屏；同时打印到控制台 """
         count = getattr(self.room, 'last_viewer_count', None)
@@ -133,13 +161,7 @@ class DanmuRecorder:
 
     def _write_viewer_count_line(self, count, now):
         """ 把人数作为单独的状态行，写入当天的弹幕 txt(与弹幕行区分，便于辨认) """
-        time_str = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(now))
-        date_str = time_str[:10]
-        # 跨天或首次写入时，切换到对应日期的文件(与弹幕同一份)
-        if date_str != self.text_date:
-            self.text_date = date_str
-            os.makedirs(f'download/{self.room_name}', exist_ok=True)
-            self.text_filename = f'download/{self.room_name}/{date_str}.txt'
+        time_str = self._begin_text_line(now)
         self._last_written_viewer = count
         with open(self.text_filename, 'a', encoding='UTF-8') as file:
             file.write(f'{time_str}  【人数】{count}\n')
@@ -200,7 +222,13 @@ class DanmuRecorder:
                 break
             if not ws.keep_running:
                 break
-            self._maybe_write_viewer_count(time.time())
+            now_ts = time.time()
+            # 录制期间按配置间隔主动刷新人数(monitor 此时已不再轮询该房间)
+            period = config.get_viewer_count_period()
+            if period > 0 and now_ts - self._last_viewer_refresh >= period:
+                self._last_viewer_refresh = now_ts
+                self._refresh_viewer_count()
+            self._maybe_write_viewer_count(now_ts)
             if t % 10 == 0:
                 obj = PushFrame()
                 obj.payloadType = 'hb'

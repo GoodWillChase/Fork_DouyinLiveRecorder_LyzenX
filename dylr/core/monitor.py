@@ -173,6 +173,10 @@ def check_room_using_api(room):
     count = room_info.get_viewer_count()
     if count is not None:
         room.last_viewer_count = count
+    else:
+        # 人数取不到时打印接口实际返回的统计字段，便于排查字段名变更
+        logger.debug(f'{room.room_name} 人数字段未取到，'
+                     f'room_view_stats={room_json.get("room_view_stats")}')
     if room_info.is_going_on_live():
         if count is not None:
             logger.info_and_print(f'检测到 {room.room_name}({room.room_id}) 开始直播，'
