@@ -15,7 +15,7 @@ from dylr.core import dy_api, app, record_manager, config
 from dylr.core.dy_pb2 import PushFrame, Response, ChatMessage
 from dylr.core.retry_policy import RetryPolicy
 from dylr.core.room_info import RoomInfo
-from dylr.util import logger, cookie_utils
+from dylr.util import file_naming, logger, cookie_utils
 
 # 纯文本弹幕文件中，用户名所占的显示宽度(全角字符按 2 个宽度计算)
 # 用户名显示宽度达到该值时不再补齐，仅用一个空格分隔(即放弃对齐)，避免挤占弹幕内容
@@ -77,7 +77,7 @@ class DanmuRecorder:
         os.makedirs("download", exist_ok=True)
         os.makedirs("download/" + self.room_name, exist_ok=True)
 
-        start_time_str = time.strftime('%Y%m%d_%H%M%S', self.start_time)
+        start_time_str = file_naming.format_recording_time(self.start_time)
         self.filename = f"download/{self.room_name}/{start_time_str}.xml"
         # 写入文件头部数据
         with open(self.filename, 'w', encoding='UTF-8') as file:
@@ -138,7 +138,7 @@ class DanmuRecorder:
         if date_str != self.text_date:
             self.text_date = date_str
             os.makedirs(f'download/{self.room_name}', exist_ok=True)
-            self.text_filename = f'download/{self.room_name}/{date_str}.txt'
+            self.text_filename = f'download/{self.room_name}/{file_naming.build_text_filename(date_str)}'
 
         # 本场第一次向当天文件写入内容时，若文件已有内容(同一天再次开播)，先空两行隔开
         if not self.text_started:

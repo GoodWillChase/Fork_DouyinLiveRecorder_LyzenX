@@ -12,7 +12,7 @@ from dylr.core.flv_segment_manager import merge_segments
 from dylr.core.room import Room
 from dylr.core.room_info import RoomInfo
 from dylr.core.video_recorder import VideoRecorder
-from dylr.util import cookie_utils, logger
+from dylr.util import cookie_utils, file_naming, logger
 
 
 class Recording:
@@ -41,7 +41,7 @@ class Recording:
             return False
 
         now = time.localtime()
-        now_str = time.strftime('%Y%m%d_%H%M%S', now)
+        now_str = file_naming.format_recording_time(now)
         video_filename = f"download/{self.room.room_name}/{now_str}.flv"
 
         try:
@@ -87,7 +87,7 @@ class Recording:
             logger.debug(f'刷新 {self.room.room_name}({self.room.room_id}) 时检测到已下播，结束录制')
             return False
         now = time.localtime()
-        now_str = time.strftime('%Y%m%d_%H%M%S', now)
+        now_str = file_naming.format_recording_time(now)
         video_filename = f"download/{self.room.room_name}/{now_str}.flv"
         self.video_recorder = None
         logger.info_and_print(f'检测到 {self.room.room_name}({self.room.room_id}) 未下播，继续录制')

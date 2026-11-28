@@ -34,3 +34,7 @@ cli_key_l = false
 # 只在人数发生变化时写入弹幕 txt 并打印日志；设 0 可关闭此刷新
 # 注意：间隔越小请求越频繁，可能增加被风控的概率，建议不低于 60
 viewer_count_period = 60
+
+# 录制结束后是否把本场断流产生的多个 flv 片段合并为一个(需要已安装 ffmpeg)
+# 合并为无损 copy，合并成功后删除原片段；默认 false，保持原有分段文件不变
+merge_flv_segments = false
