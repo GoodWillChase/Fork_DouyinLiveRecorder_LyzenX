@@ -8,3 +8,8 @@ __pycache__/
 forum.MD
 
 .workbuddy
+
+# 飞书长连接守护进程：密钥与运行时文件
+/feishu_bridge/.env
+/feishu_bridge/__pycache__/
+/logs/feishu_bridge/

@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.dylr.feishu-bridge</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/opt/homebrew/Caskroom/miniconda/base/bin/python</string>
+        <string>-m</string>
+        <string>feishu_bridge.bridge</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/zhang/Dev/Fork_DouyinLiveRecorder_LyzenX</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PYTHONPATH</key>
+        <string>/Users/zhang/Dev/Fork_DouyinLiveRecorder_LyzenX</string>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <!-- 进程异常退出后至少间隔 10 秒再重启，避免崩溃风暴 -->
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <key>StandardOutPath</key>
+    <string>/Users/zhang/Dev/Fork_DouyinLiveRecorder_LyzenX/logs/feishu_bridge/launchd.out.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/Users/zhang/Dev/Fork_DouyinLiveRecorder_LyzenX/logs/feishu_bridge/launchd.err.log</string>
+</dict>
+</plist>

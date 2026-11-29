@@ -70,9 +70,10 @@ def init(gui_mode: bool):
         logger.instance.setLevel(logging.DEBUG)
     record_manager.rooms = config.read_rooms()
 
-    if config.is_cli_key_l_enable():
-        t = threading.Thread(target=cli_state_manager.run)
-        # t.setDaemon(True)
+    # 后台启动时 stdin 不是 tty，按键监听会立刻报错或阻塞进程退出；
+    # 该线程必须设为 daemon，否则开启 cli_key_l 会让主程序无法退出。
+    if config.is_cli_key_l_enable() and sys.stdin and sys.stdin.isatty():
+        t = threading.Thread(target=cli_state_manager.run, daemon=True)
         t.start()
 
     _call_plugin('on_loaded', gui_mode)
@@ -96,7 +97,12 @@ def start_gui():
 
 def sigint_handler(signum, frame):
     request_stop()
-    logger.fatal_and_print('catched SIGINT(Ctrl+C) signal')
+    try:
+        signal_name = signal.Signals(signum).name
+    except ValueError:
+        signal_name = f'信号 {signum}'
+    # 正常停止不是致命错误，且 SIGTERM 不应显示成 Ctrl+C。
+    logger.warning_and_print(f'收到 {signal_name}，正在停止录制')
     _call_plugin('on_close')
 
 
